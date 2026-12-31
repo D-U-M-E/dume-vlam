@@ -7,7 +7,13 @@ model=qwen3:4b-instruct-2507-q4_K_M
 export OLLAMA_HOST=127.0.0.1:11434
 case "$mode" in
   test|monitor) ;;
-  setup|debug|check|live|typed|connect|connect-typed)
+  live|typed|connect|connect-typed|debug)
+    if ! ollama show "$model" >/dev/null 2>&1; then
+      echo "Qwen isn't running, so only the simple phrases will work (like 'find the bottle')."
+      echo "To get the rest: run ollama serve in another terminal, and bash run_dume_v5.sh setup once."
+    fi
+    ;;
+  setup|check)
     if ! command -v ollama >/dev/null; then
       echo 'Install Ollama first using https://ollama.com/download/linux then run setup.'
       exit 1

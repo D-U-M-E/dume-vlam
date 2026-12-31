@@ -84,3 +84,14 @@ The /dume/intent JSON includes preview_only=true, intent, status and reply. Scen
 - Minimum confidence is 0.60 for voice and 0.50 for detections. Detection age limit is 0.8 seconds including reported extra age. The upstream tracker can retain objects while reporting age zero. Fresh messages do not guarantee the object is still present.
 - Find checks the current view once. Follow reports a candidate ID, never speaker identity. Approximate or rear range is discarded. Holding estimates nearby candidates within 0.65 m in the horizontal plane. It cannot verify a grasp. Multiple matches can require clarification.
 - Room, docking, help, turning and other requests are labels only. The model can misunderstand speech and invent conversational details. No safety decision should depend on it. Use an independent physical emergency stop.
+
+## What changed on the fixes branch
+
+- Stop, cancel, "forget it", "wait" and "don't go" always count, even when they're old, unclear or long.
+- What Qwen answers has to match what was said. An object nobody mentioned, or an order with an "if" in it, becomes a question back.
+- It works without Ollama for the simple phrases, and says so. If Qwen hangs, it tells you after 15 seconds.
+- What people say isn't printed. `DUME_SHOW_SPEECH=1` turns that on.
+- Going to something needs a sighting newer than 0.8 s. Finding it allows 3 s.
+- One dead camera is reported as "I can't tell", not as "it isn't there".
+
+Tests: `python3 -m pytest -q tests` needs nothing. `python3 tests/live_check.py` needs ROS, and uses its own private ROS network.

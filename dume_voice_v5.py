@@ -6,10 +6,14 @@ MODEL = "qwen3:4b-instruct-2507-q4_K_M"
 API = "http://127.0.0.1:11434/api/chat"
 FRAME_TTL, VOICE_TTL, CONTEXT_TTL = 0.8, 5.0, 20.0
 MIN_DETECTION, MIN_VOICE = 0.5, 0.60
+OBJECT_TTL = 3.0  # seconds since an object was last seen. Make it lower when the robot moves
+SHOW_JSON = False  # True prints the full message, not just the reply
+LOOK_ALIKES = {"bottle", "can", "cup"}  # the camera mixes these up sometimes
 
 import argparse
 import json
 import math
+import os
 import queue
 import re
 import sys
@@ -17,6 +21,7 @@ import threading
 import time
 import urllib.request
 
+SHOW_SPEECH = os.environ.get("DUME_SHOW_SPEECH") == "1"  # what people say stays private
 TOPICS = ("/objects", "/people", "/back/objects", "/back/people")
 INTENTS = """stop cancel pause resume follow_person come_here approach_object
 go_to_room return_home dock find_object locate_object describe_scene count
@@ -63,6 +68,23 @@ ALIASES = {
     "refrigerator": "fridge",
     "potted plant": "plant",
     "dining table": "table",
+    "trashcan": "trash can",
+    "garbage can": "trash can",
+    "garbage": "trash can",
+    "trash": "trash can",
+    "bin": "trash can",
+    "toilet roll": "toilet paper",
+    "paper towels": "paper towel",
+    "sneaker": "shoe",
+    "boot": "shoe",
+    "desk": "table",
+    "eyeglasses": "glasses",
+    "soda": "can",
+    "soda can": "can",
+    "fan": "fan",
+    "earphones": "headphones",
+    "persons": "person",
+    "guy": "person",
 }
 TARGETS = {"find_object", "locate_object", "approach_object", "follow_person", "count"}
 MOTION = {
@@ -78,7 +100,19 @@ MOTION = {
     "dock",
 }
 STOP = re.compile(
-    r"\b(stop|halt|freeze|emergency stop|cancel|never mind|nevermind|abort)\b", re.I
+    r"\b(stop|halt|freeze|emergency stop|cancel|never ?mind|abort|quit|forget (?:it|that|about it)"
+    r"|hold (?:on|up|it)|wait|no longer)\b", re.I
+)
+# Saying not to go calls off whatever it was doing. "I don't know" doesn't
+NEGATED = re.compile(r"\b(don['’]?t|dont|do not|never|no need to|not now)\b", re.I)
+CALLED_OFF = re.compile(
+    r"\b(don['’]?t|dont|do not|never|no need to)\b(?: \w+){0,2}? (go|move|come|follow|find|look|locate"
+    r"|approach|drive|turn|take|bring|start|bother|do (?:it|that))\b|\bnot now\b", re.I
+)
+# These have a condition or a second step in them, so it can't be sure when to go
+CONDITION = re.compile(r"\b(if|when|unless|until|after|before|once|then|while|in case)\b", re.I)
+CLAIMS = re.compile(
+    r"\bI(?:['’]m| am|['’]ll| will| have|['’]ve| can see| see)\b|\blet me\b|\bon my way\b", re.I
 )
 
 
@@ -87,8 +121,48 @@ def clean(s):
 
 
 def label(s):
-    s = re.sub(r"^(?:the |my |a |an )+", "", clean(s))
-    return ALIASES.get(s, s)
+    s = re.sub(r"^(?:the |my |a |an |your |some )+", "", clean(s))
+    s = ALIASES.get(s, s)
+    if s not in COMMON:  # "bottles" is a bottle, but "glasses" isn't a glass
+        for one in (s[:-1] if s.endswith("s") else s, s[:-2] if s.endswith("es") else s):
+            one = ALIASES.get(one, one)
+            if one in COMMON:
+                return one
+    return s
+
+
+def mentioned(target, text):
+    """Did they really say it? The model sometimes makes up an object."""
+    words = clean(text).split()
+    pieces = (" ".join(words[i:i + n]) for n in (1, 2, 3) for i in range(len(words)))
+    return any(label(x) == target for x in pieces) or f" {target} " in f" {' '.join(words)} "
+
+
+# What people say never goes through a proxy, even when the computer has one set up
+LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def warm_up():
+    """Loads the model before the first question, because that can take a minute."""
+    body = json.dumps({"model": MODEL, "messages": [], "keep_alive": "15m"}).encode()
+    try:
+        with LOCAL.open(urllib.request.Request(API, body, {"Content-Type": "application/json"}), timeout=180):
+            return True
+    except Exception:
+        return False
+
+
+def grounded(p, text, previous):
+    """The model may only pick from what was really said."""
+    before = (previous or {}).get("target", "")
+    if p["intent"] in MOTION and CONDITION.search(text):
+        return dict(p, intent="clarify", target="", reply="")
+    if p["target"] and p["intent"] in TARGETS | MOTION and p["intent"] != "follow_person":
+        if not mentioned(p["target"], text) and p["target"] != before:
+            return dict(p, intent="clarify", target="", reply="")
+    if CLAIMS.search(p["reply"]):  # it can't see, move or do anything, so it can't say it does
+        p = dict(p, reply="")
+    return p
 
 
 def parse(text, previous=None):
@@ -110,7 +184,7 @@ def parse(text, previous=None):
     req = urllib.request.Request(
         API, json.dumps(body).encode(), {"Content-Type": "application/json"}
     )
-    with urllib.request.urlopen(req, timeout=120) as response:
+    with LOCAL.open(req, timeout=60) as response:
         result = json.loads(response.read(65536))
     if result.get("done_reason") == "length":
         raise ValueError("truncated answer")
@@ -126,13 +200,15 @@ def parse(text, previous=None):
     ):
         raise ValueError("invalid intent JSON")
     p["target"] = label(p["target"])
+    if re.search(r"\b(closest|nearest)\b", text, re.I):
+        p["selector"] = "nearest"
     # Room and physical object requests share a verb. Resolve known target types locally.
     if p["intent"] in ("approach_object", "go_to_room"):
         if p["target"] in COMMON:
             p["intent"] = "approach_object"
         elif p["target"] in ROOMS:
             p["intent"] = "go_to_room"
-    return p
+    return grounded(p, text, previous)
 
 
 def number(x, lo, hi):
@@ -220,13 +296,16 @@ class Scene:
                     x
                     for x in items
                     if x["confidence"] >= MIN_DETECTION
-                    and -0.2 <= now - x["observed"] <= FRAME_TTL
+                    and -0.2 <= now - x["observed"]
+                    <= (FRAME_TTL if x["name"] == "person" else OBJECT_TTL)
                 )
         return fresh, rows
 
 
 def select(rows, side):
     if side in ("nearest", "farthest") and rows:
+        # the back camera can't measure distance, so only compare what's in front
+        rows = [x for x in rows if x["camera"] == "front"] or rows
         if any(x["meters"] is None for x in rows):
             return []
         best = (min if side == "nearest" else max)(x["meters"] for x in rows)
@@ -254,7 +333,7 @@ def describe(x):
 def resolve(p, fresh, rows):
     intent, target, side = p["intent"], p["target"], p["selector"]
     if intent in {"chat", "greeting", "joke"}:
-        return "conversation", p["reply"] or "Hi!", []
+        return "conversation", p["reply"] or "I'm here. Ask me to find something.", []
     if intent in ("unknown", "clarify"):
         return "clarify", "Could you rephrase that as one request?", []
     if intent == "request_help":
@@ -334,7 +413,18 @@ def resolve(p, fresh, rows):
     if candidates and not hits and side in ("nearest", "farthest"):
         return "no_depth", "I need measured distances to compare them.", []
     if intent == "count":
-        return "answer", f"Matching detections in fresh feeds: {len(hits)}.", hits
+        return "answer", f"I see {len(hits)}" + (": " if hits else ".") + "; ".join(
+            map(describe, hits[:8])), hits
+    similar = [x for x in rows if {x["name"], target} <= LOOK_ALIKES]
+    if not candidates and similar and intent not in MOTION:
+        return (
+            "not_visible",
+            f"No {target}, but it could be this: " + "; ".join(map(describe, similar[:3])),
+            [],
+        )
+    if not hits and side != "behind" and topic not in fresh:
+        # one camera being off isn't the same as the thing not being there
+        return "no_data", f"The front camera isn't sending anything, so I can't tell. No {target} behind.", []
     if not hits:
         return (
             "not_visible",
@@ -342,7 +432,8 @@ def resolve(p, fresh, rows):
             [],
         )
     if len(hits) > 1:
-        return "clarify", f"I have {len(hits)} matches. Which one?", hits
+        return "clarify", f"I see {len(hits)}, which one? " + "; ".join(
+            map(describe, hits[:8])), hits
     hit = hits[0]
     if intent in MOTION and (not hit["meters"] or hit["camera"] != "front"):
         return "no_depth", describe(hit) + ". No usable front range.", hits
@@ -369,6 +460,8 @@ def packet(intent, status, reply, **fields):
 def request(data, now):
     text = data["text"]
     stamp = number(data["time"], 0, 1e11)
+    if isinstance(text, str):
+        text = text.encode("utf-8", "ignore").decode()
     if not isinstance(text, str) or not 0 < len(text.strip()) <= 320:
         raise ValueError("invalid transcript")
     if not -0.25 <= now - stamp <= VOICE_TTL:
@@ -403,8 +496,10 @@ SIMPLE = {
     "is the way clear": "describe_path",
 }
 COMMON = set(
-    "person phone bottle cup chair couch table bed tv laptop fridge book remote backpack door wheelchair keys glasses wallet can box bench toilet oven bicycle plant".split()
-)
+    "person phone bottle cup chair couch table bed tv laptop fridge book remote backpack door wheelchair keys glasses wallet can box bench toilet oven bicycle plant"
+    " shoe bowl fork knife spoon banana apple orange clock vase scissors mouse keyboard microwave sink"
+    " toaster stairs cable headphones pen fan controller suitcase handbag umbrella dog cat bag".split()
+) | {"trash can", "toilet paper", "paper towel", "light switch", "teddy bear"}
 ROOMS = {
     "living room",
     "kitchen",
@@ -445,6 +540,21 @@ def fast(text):
                 i, "", "behind" if words == "turn around" else words.split()[-1]
             )
         return build(i, "person" if i in ("follow_person", "count") else "")
+    def known(name):
+        name = label(name)
+        return next((n for n in (name, name[:-1]) if n in COMMON), None)
+
+    now = r"(?: (?:right now|now|here|in frame|in the frame|in view|in front of you))*"
+    m = re.fullmatch(
+        r"(?:where is|who is|find|locate|how far is) the (?:closest|nearest) (.+?)" + now, words)
+    if m and known(m[1]):
+        return build("locate_object", known(m[1]), "nearest")
+    m = re.fullmatch(r"(?:is there|do you see|see|you see) (?:a|an|the|my) (.+?)" + now, words)
+    if m and known(m[1]):
+        return build("locate_object", known(m[1]))
+    m = re.fullmatch(r"how many (.+?)(?: are there| are| do you see| can you see)?" + now, words)
+    if m and known(m[1]):
+        return build("count", known(m[1]))
     m = re.fullmatch(
         r"(go to|take me to|approach|find|look for|where is|locate) (.+?)(?: on (?:the |my )?(left|right)| (behind me))?",
         words,
@@ -470,11 +580,18 @@ def immediate(text, confidence):
             "stop" if re.search(r"\b(stop|halt|freeze)\b", text, re.I) else "cancel"
         )
         return packet(intent, "cancelled", "Preview cleared. No hardware stop sent.")
+    if CALLED_OFF.search(text):
+        return packet("cancel", "negated", "Okay, I won't. Preview cleared.")
     if confidence < MIN_VOICE:
         return packet("clarify", "low_voice_confidence", "Could you repeat that?")
-    if re.search(r"\b(don['’]?t|do not|never|no need to|not now)\b", text, re.I):
+    if NEGATED.search(text):
         return packet("clarify", "negated", "No task selected.")
     return None
+
+
+def calls_off(text):
+    """Stop, cancel and "don't go" always count, however old, unclear or long they are."""
+    return isinstance(text, str) and bool(STOP.search(text) or CALLED_OFF.search(text))
 
 
 def finish(p, scene, now):
@@ -492,6 +609,8 @@ def finish(p, scene, now):
             "clarify", "clarify", "Please specify the destination or direction."
         )
     fresh, rows = scene.snapshot(now)
+    if intent in MOTION:  # an old direction is fine to talk about, not to go to
+        rows = [x for x in rows if now - x["observed"] <= FRAME_TTL]
     status, reply, hits = resolve(p, fresh, rows)
     return packet(
         intent,
@@ -508,8 +627,8 @@ def finish(p, scene, now):
 def infer(text, context):
     try:
         return parse(text, context)
-    except (OSError, *ERR) as exc:
-        print("Ollama:", exc, file=sys.stderr)
+    except Exception as exc:  # whatever it is, the thread that waits for answers has to survive
+        print("Ollama:", type(exc).__name__, exc, file=sys.stderr)
         return None
 
 
@@ -524,7 +643,7 @@ class Session:
 
     def result(self, p, scene, now):
         if p is None:
-            return packet("unknown", "model_error", "Check Ollama and run setup again.")
+            return packet("unknown", "model_error", "I only know the simple phrases right now. Check Ollama.")
         if p["intent"] == "repeat":
             return packet("repeat", "answer", self.last or "Nothing to repeat.")
         result = finish(p, scene, now)
@@ -597,6 +716,7 @@ def debug():
 
 def ros(mode):
     import rclpy
+    from rclpy.executors import ExternalShutdownException
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy
     from std_msgs.msg import String
@@ -621,28 +741,46 @@ def ros(mode):
             String, topic, lambda msg, t=topic: camera(msg, t), qos
         )
     work, done, keyboard = queue.Queue(1), queue.Queue(), queue.Queue()
-    generation, last_voice = 0, -1
+    generation, last_voice, last_now = 0, -1, 0.0
+    waiting = None  # the question Qwen is thinking about: (token, when it was said, confidence)
+
+    def clock_ok():
+        """When the clock jumps back, everything from before is from the future. Forget it."""
+        nonlocal generation, last_voice, last_now, session, waiting
+        now = clock()
+        if now < last_now - 0.5:
+            scene.frames.clear()
+            generation, last_voice, session, waiting = generation + 1, -1, Session(), None
+            node.get_logger().warning("The clock jumped back, so I forgot everything from before.")
+        last_now = now
 
     def publish(out):
-        raw = json.dumps(out, ensure_ascii=False, allow_nan=False)
-        print(raw, flush=True)
+        out["reply"] = out["reply"].encode("utf-8", "ignore").decode()
+        raw = json.dumps(out, allow_nan=False)
+        print(raw if SHOW_JSON else "D.U.M.E.  " + out["reply"], flush=True)
         intents.publish(String(data=raw))
         replies.publish(String(data=out["reply"]))
 
     def worker():
+        if not warm_up():
+            print("Qwen isn't running, so only the simple phrases work.", file=sys.stderr, flush=True)
         while True:
             token, text, context, stamp, confidence = work.get()
             if token == generation:
                 done.put((token, infer(text, context), stamp, confidence))
 
     def submit(text, stamp, confidence):
-        nonlocal generation, session
+        nonlocal generation, session, waiting
+        out = immediate(text, confidence)
+        if out and out["status"] == "low_voice_confidence":  # noise doesn't replace a real question
+            publish(dict(out, voice_time=stamp, voice_confidence=confidence))
+            return
         generation += 1
+        waiting = None
         try:
             work.get_nowait()
         except queue.Empty:
             pass
-        out = immediate(text, confidence)
         if out:
             session = Session()
             publish(dict(out, voice_time=stamp, voice_confidence=confidence))
@@ -656,7 +794,8 @@ def ros(mode):
                 )
             )
         else:
-            print("Interpreting with Qwen...", flush=True)
+            print("Thinking...", flush=True)
+            waiting = generation, stamp, confidence
             work.put_nowait(
                 (generation, text, session.previous(clock()), stamp, confidence)
             )
@@ -664,11 +803,21 @@ def ros(mode):
     def voice(msg):
         nonlocal last_voice
         try:
-            text, stamp, confidence = request(json.loads(msg.data), clock())
+            clock_ok()
+            now, data = clock(), json.loads(msg.data)
+            said = data.get("text") if isinstance(data, dict) else None
+            if calls_off(said):
+                stamp = data.get("time")
+                ok = type(stamp) in (int, float) and math.isfinite(stamp) and stamp <= now + 0.25
+                last_voice = max(last_voice, stamp if ok else now)
+                if mode == "ros":
+                    submit(said[:320], stamp if ok else now, 1.0)
+                return
+            text, stamp, confidence = request(data, now)
             if stamp <= last_voice:
                 return
             last_voice = stamp
-            print(f"Heard ({confidence:.2f}): {text}", flush=True)
+            print(f"Heard ({confidence:.2f})" + (f": {text}" if SHOW_SPEECH else ""), flush=True)
             if mode == "ros":
                 submit(text, stamp, confidence)
         except ERR as exc:
@@ -680,6 +829,8 @@ def ros(mode):
                 keyboard.put(line.strip()[:320])
 
     def tick():
+        nonlocal generation, waiting
+        clock_ok()
         try:
             submit(keyboard.get_nowait(), clock(), 1.0)
         except queue.Empty:
@@ -688,13 +839,13 @@ def ros(mode):
             token, p, stamp, c = done.get_nowait()
             if token != generation:
                 continue
-            now = clock()
-            if not -0.25 <= now - stamp <= 15:
-                print("Late prediction (diagnostic only):", p, flush=True)
-                out = packet("unknown", "expired", "Request expired. Please repeat.")
-            else:
-                out = session.result(p, scene, now)
-            publish(dict(out, source="qwen3", voice_time=stamp, voice_confidence=c))
+            waiting = None
+            publish(dict(session.result(p, scene, clock()), source="qwen3", voice_time=stamp, voice_confidence=c))
+        if waiting and clock() - waiting[1] > 15:
+            _, stamp, c = waiting
+            generation, waiting = generation + 1, None
+            publish(dict(packet("unknown", "expired", "That took too long. Please say it again."),
+                         source="qwen3", voice_time=stamp, voice_confidence=c))
 
     if mode != "typed":
         node.create_subscription(String, "/voice_command", voice, 10)
@@ -717,6 +868,8 @@ def ros(mode):
     print("DUME v5 | PREVIEW ONLY |", mode, "| Ctrl+C to quit", flush=True)
     try:
         rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
     finally:
         node.destroy_node()
         if rclpy.ok():
@@ -739,7 +892,7 @@ def test():
     ]:
         msg = dict(intent=intent, target=name, selector="any", reply="")
         raw = json.dumps(dict(message=dict(content=json.dumps(msg)))).encode()
-        with patch.object(urllib.request, "urlopen", return_value=BytesIO(raw)):
+        with patch.object(LOCAL, "open", return_value=BytesIO(raw)):
             assert parse("go to the " + name)["intent"] == expected
     assert fast("please follow me")["intent"] == "follow_person"
     assert fast("Please go to the water bottle on the left")["selector"] == "left"
@@ -757,6 +910,31 @@ def test():
     assert immediate("Don't take me there", 1)["status"] == "negated"
     assert immediate("go", 0.2)["status"] == "low_voice_confidence"
     assert label("my cell phone") == "phone" and label("the water bottle") == "bottle"
+    for plural, one in dict(bottles="bottle", glasses="glasses", keys="keys", couches="couch", shoes="shoe",
+                            boxes="box", scissors="scissors").items():
+        assert label(plural) == one, plural
+    assert fast("find the trash can")["target"] == "trash can"
+    for words in ("quit", "forget it", "wait", "hold on", "Nevermind", "no longer follow me", "don't go to the chair",
+                  "please do not go there", "never move", "dont follow me"):
+        assert calls_off(words) and immediate(words, 0)["intent"] in ("cancel", "stop"), words
+    for words in ("find the bottle", "I don't know", "follow me", "go to the chair", "waiter"):
+        assert not calls_off(words), words
+    said = dict(intent="approach_object", target="bottle", selector="any", reply="")
+    assert grounded(said, "go to the water bottle", None)["intent"] == "approach_object"
+    assert grounded(said, "go over to it", dict(target="bottle"))["intent"] == "approach_object"
+    assert grounded(said, "what a nice day", None)["intent"] == "clarify"
+    assert grounded(said, "if you see a bottle go to it", None)["intent"] == "clarify"
+    assert grounded(dict(said, intent="chat", reply="I'm on my way!"), "hey", None)["reply"] == ""
+    with patch.object(LOCAL, "open", side_effect=__import__("http.client").client.IncompleteRead(b"")):
+        assert infer("hello there", None) is None
+    assert request(dict(time=100, text="find it\ud83d", confidence=1), 100)[0] == "find it"
+    lone = Scene()  # only the back camera works
+    lone.update("/back/objects", dict(time=100, objects=[]), 100)
+    assert finish(dict(intent="find_object", target="cup", selector="any", reply=""), lone, 100)["status"] == "no_data"
+    old = Scene()
+    old.update("/objects", dict(time=100, objects=[dict(name="cup", confidence=0.9, degrees=5, meters=1.5, age=2)]), 100)
+    for i, status in (("find_object", "match"), ("approach_object", "not_visible")):
+        assert finish(dict(intent=i, target="cup", selector="any", reply=""), old, 100)["status"] == status
     row = dict(name="chair", confidence=0.9, degrees=170, meters=1.0)
     scene.update("/back/objects", dict(time=100, objects=[row]), 100)
     assert ask("approach_object", "chair")["status"] == "clarify"
@@ -765,7 +943,7 @@ def test():
     for key, val in (
         ("about", True),
         ("meters", None),
-        ("age", 2.0),
+        ("age", 4.0),
         ("confidence", 0.1),
     ):
         scene.update(
