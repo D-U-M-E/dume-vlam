@@ -5,7 +5,9 @@ DEBUG = True  # Default when launched directly. Launcher modes override this.
 MODEL = "qwen3:4b-instruct-2507-q4_K_M"
 API = "http://127.0.0.1:11434/api/chat"
 FRAME_TTL, VOICE_TTL, CONTEXT_TTL = 0.8, 5.0, 20.0
-MIN_DETECTION, MIN_VOICE = 0.5, 0.60
+# people_node.py already checks everything over several pictures, and then keeps sending it while it's
+# at least 0.25 sure. Asking for more here threw away real bottles
+MIN_DETECTION, MIN_VOICE = 0.25, 0.60
 OBJECT_TTL = 3.0  # seconds since an object was last seen. Make it lower when the robot moves
 SHOW_JSON = False  # True prints the full message, not just the reply
 LOOK_ALIKES = {"bottle", "can", "cup"}  # the camera mixes these up sometimes
@@ -111,6 +113,7 @@ CALLED_OFF = re.compile(
 )
 # These have a condition or a second step in them, so it can't be sure when to go
 CONDITION = re.compile(r"\b(if|when|unless|until|after|before|once|then|while|in case)\b", re.I)
+GOING = re.compile(r"\b(go|drive|move|come|follow|approach|roll|head|turn|take me|bring me)\b", re.I)
 CLAIMS = re.compile(
     r"\bI(?:['’]m| am|['’]ll| will| have|['’]ve| can see| see)\b|\blet me\b|\bon my way\b", re.I
 )
@@ -155,7 +158,7 @@ def warm_up():
 def grounded(p, text, previous):
     """The model may only pick from what was really said."""
     before = (previous or {}).get("target", "")
-    if p["intent"] in MOTION and CONDITION.search(text):
+    if CONDITION.search(text) and (p["intent"] in MOTION or GOING.search(text)):
         return dict(p, intent="clarify", target="", reply="")
     if p["target"] and p["intent"] in TARGETS | MOTION and p["intent"] != "follow_person":
         if not mentioned(p["target"], text) and p["target"] != before:
@@ -516,20 +519,25 @@ def fast(text):
     words = clean(re.sub(r"\bplease\b", " ", text, flags=re.I))
     words = re.sub(r"^(hey dummy |hey dume )", "", words)
     words = re.sub(r"^(can you |could you |would you )", "", words)
+    words = re.sub(r"^(where|what|who|how) (?:s|are|re)\b", r"\1 is", words)      # "where's", "where are"
+    words = re.sub(r"^find me ", "find ", words)
+    words = re.sub(r"^search for ", "look for ", words)
+    words = re.sub(r"^(?:go|drive|move|come|head)(?: over| up| back)? (?:to|towards?) (?!me$)", "go to ", words)
+    words = re.sub(r"(?<= )(?:for me|at|right now|now|again)$", "", words).strip()
+    if words in ("what is in front of me", "what is in front of us", "what do you see in front of me"):
+        return dict(intent="describe_scene", target="", selector="front", reply="")
 
     def build(i, t="", side="any"):
         return dict(intent=i, target=t, selector=side, reply="")
 
     if words in (
         "what is behind me",
-        "what s behind me",
         "what is behind us",
         "what do you see behind me",
     ):
         return build("describe_scene", "", "behind")
     if words in (
         "who is behind me",
-        "who s behind me",
         "how many people are behind me",
     ):
         return build("count", "person", "behind")
@@ -560,6 +568,8 @@ def fast(text):
         words,
     )
     if not m:
+        m = re.fullmatch(r"(how far is) (.+?)()()", words)
+    if not m:
         return None
     verb, name, side, back = m.groups()
     name = label(name)
@@ -567,7 +577,7 @@ def fast(text):
         return None
     if verb in ("find", "look for"):
         i = "find_object"
-    elif verb in ("locate", "where is"):
+    elif verb in ("locate", "where is", "how far is"):
         i = "locate_object"
     else:
         i = "go_to_room" if name in ROOMS else "approach_object"
@@ -610,8 +620,12 @@ def finish(p, scene, now):
         )
     fresh, rows = scene.snapshot(now)
     if intent in MOTION:  # an old direction is fine to talk about, not to go to
+        older = resolve(p, fresh, rows)
         rows = [x for x in rows if now - x["observed"] <= FRAME_TTL]
     status, reply, hits = resolve(p, fresh, rows)
+    if intent in MOTION and status == "not_visible" and older[0] == "match":
+        ago = now - older[2][0]["observed"]
+        status, reply, hits = "look_again", f"{older[1]}. That was {ago:.0f} seconds ago, so I'd look again first.", []
     return packet(
         intent,
         status,
@@ -914,6 +928,18 @@ def test():
                             boxes="box", scissors="scissors").items():
         assert label(plural) == one, plural
     assert fast("find the trash can")["target"] == "trash can"
+    for words, i, t in (("where's the bottle?", "locate_object", "bottle"), ("Where\u2019s my phone", "locate_object", "phone"),
+                        ("where are my keys", "locate_object", "keys"), ("find me the bottle", "find_object", "bottle"),
+                        ("where is the bottle at", "locate_object", "bottle"), ("search for the bottle", "find_object", "bottle"),
+                        ("go over to the bottle", "approach_object", "bottle"), ("drive to the chair", "approach_object", "chair"),
+                        ("could you please find my bottle for me", "find_object", "bottle"),
+                        ("how far is the bottle", "locate_object", "bottle"), ("who's behind me", "count", "person"),
+                        ("what's in front of me", "describe_scene", "")):
+        p = fast(words)
+        assert p and (p["intent"], p["target"]) == (i, t), (words, p)
+    assert fast("come to me")["intent"] == fast("come here")["intent"] == "come_here"
+    for words in ("move the chair", "come on", "where's the party", "get me a drink", "drive the car"):
+        assert (fast(words) or {}).get("intent") != "approach_object", words
     for words in ("please pause now", "pause for a second", "quit", "forget it", "wait", "hold on", "Nevermind", "no longer follow me", "don't go to the chair",
                   "please do not go there", "never move", "dont follow me"):
         assert calls_off(words) and immediate(words, 0)["intent"] in ("cancel", "stop"), words
@@ -924,6 +950,8 @@ def test():
     assert grounded(said, "go over to it", dict(target="bottle"))["intent"] == "approach_object"
     assert grounded(said, "what a nice day", None)["intent"] == "clarify"
     assert grounded(said, "if you see a bottle go to it", None)["intent"] == "clarify"
+    assert grounded(dict(said, intent="find_object"), "if you see the bottle, go to it", None)["intent"] == "clarify"
+    assert grounded(dict(said, intent="find_object"), "look if you see a bottle", None)["intent"] == "find_object"
     assert grounded(dict(said, intent="chat", reply="I'm on my way!"), "hey", None)["reply"] == ""
     with patch.object(LOCAL, "open", side_effect=__import__("http.client").client.IncompleteRead(b"")):
         assert infer("hello there", None) is None
@@ -933,8 +961,11 @@ def test():
     assert finish(dict(intent="find_object", target="cup", selector="any", reply=""), lone, 100)["status"] == "no_data"
     old = Scene()
     old.update("/objects", dict(time=100, objects=[dict(name="cup", confidence=0.9, degrees=5, meters=1.5, age=2)]), 100)
-    for i, status in (("find_object", "match"), ("approach_object", "not_visible")):
+    for i, status in (("find_object", "match"), ("approach_object", "look_again")):
         assert finish(dict(intent=i, target="cup", selector="any", reply=""), old, 100)["status"] == status
+    weak = Scene()  # the camera program is happy with 0.3, so this has to be too
+    weak.update("/objects", dict(time=100, objects=[dict(name="cup", confidence=0.3, degrees=5, meters=1.5)]), 100)
+    assert finish(dict(intent="find_object", target="cup", selector="any", reply=""), weak, 100)["status"] == "match"
     row = dict(name="chair", confidence=0.9, degrees=170, meters=1.0)
     scene.update("/back/objects", dict(time=100, objects=[row]), 100)
     assert ask("approach_object", "chair")["status"] == "clarify"
