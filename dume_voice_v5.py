@@ -100,7 +100,7 @@ MOTION = {
     "dock",
 }
 STOP = re.compile(
-    r"\b(stop|halt|freeze|emergency stop|cancel|never ?mind|abort|quit|forget (?:it|that|about it)"
+    r"\b(stop|halt|freeze|emergency stop|cancel|pause|never ?mind|abort|quit|forget (?:it|that|about it)"
     r"|hold (?:on|up|it)|wait|no longer)\b", re.I
 )
 # Saying not to go calls off whatever it was doing. "I don't know" doesn't
@@ -914,7 +914,7 @@ def test():
                             boxes="box", scissors="scissors").items():
         assert label(plural) == one, plural
     assert fast("find the trash can")["target"] == "trash can"
-    for words in ("quit", "forget it", "wait", "hold on", "Nevermind", "no longer follow me", "don't go to the chair",
+    for words in ("please pause now", "pause for a second", "quit", "forget it", "wait", "hold on", "Nevermind", "no longer follow me", "don't go to the chair",
                   "please do not go there", "never move", "dont follow me"):
         assert calls_off(words) and immediate(words, 0)["intent"] in ("cancel", "stop"), words
     for words in ("find the bottle", "I don't know", "follow me", "go to the chair", "waiter"):
